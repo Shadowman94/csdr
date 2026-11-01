@@ -73,11 +73,11 @@ typename MonoFractionalDecimator<T>::Denominator MonoFractionalDecimator<T>::cal
 
 template <typename T>
 MonoFractionalDecimator<T>::~MonoFractionalDecimator() {
-    
+
 }
 
 template <typename T>
-bool MonoFractionalDecimator<T>::canProcess(DenominatorImmutable* denomImmutable, DenominatorState* denomState, size_t readerAvailable, size_t writterAvailable, double rate) {   
+bool MonoFractionalDecimator<T>::canProcess(DenominatorImmutable* denomImmutable, DenominatorState* denomState, size_t readerAvailable, size_t writterAvailable, double rate) {
     size_t size = std::min(readerAvailable, (size_t) std::ceil((writterAvailable) / rate));
     size_t filterLen = denomImmutable->filter != nullptr ? denomImmutable->filter->getOverhead() : 0;
     return ceilf(denomState->where) + denomImmutable->num_poly_points + filterLen < size;
@@ -85,17 +85,18 @@ bool MonoFractionalDecimator<T>::canProcess(DenominatorImmutable* denomImmutable
 
 template <typename T>
 typename MonoFractionalDecimator<T>::ProcessState MonoFractionalDecimator<T>::process(DenominatorImmutable* denom, DenominatorState* denomState, const std::vector<T>& input, size_t readerAvailable, size_t writerWriteable, double rate) {
-    
+
     if (!denom || !denomState) {
         printf("MonoFractionalDecimator::ProcessState::process - Denominators not available!\n");
         return ProcessState();
     }
-    
+
     ProcessState state;
     state.output = std::vector<T>(writerWriteable);
 
     int oi = 0;
-    int index_high, index;
+    int index_high;
+    int index = 0;
     size_t size = std::min(readerAvailable, (size_t) std::ceil(writerWriteable / rate));
     size_t filterLen = denom->filter != nullptr ? denom->filter->getOverhead() : 0;
 
@@ -117,7 +118,7 @@ typename MonoFractionalDecimator<T>::ProcessState MonoFractionalDecimator<T>::pr
             }
             id++;
         }
-        
+
         T acc = T(0);
         if (denom->filter != nullptr) {
             T* input_ptr = const_cast<T*>(input.data());
@@ -141,13 +142,19 @@ typename MonoFractionalDecimator<T>::ProcessState MonoFractionalDecimator<T>::pr
         limit = ceil_val + num_poly + filterLen;
     }
 
-    int input_processed = 0;
+    if (oi == 0) {
+        state.input_processed = 0;
+        state.output_processed = 0;
+        return state;
+    }
 
-    input_processed = index + denom->xifirst;
+    int input_processed = index + denom->xifirst;
     denomState->where -= input_processed;
+    if (input_processed < 0) input_processed = 0;
+    if ((size_t) input_processed > readerAvailable) input_processed = (int) readerAvailable;
 
-    state.input_processed = input_processed;
-    state.output_processed = oi;
+    state.input_processed = (size_t) input_processed;
+    state.output_processed = (size_t) oi;
 
     return state;
 }
@@ -233,7 +240,7 @@ StereoFractionalDecimator<T>::StereoFractionalDecimator(float rateMPX, float rat
         denomImmutable = new typename MonoFractionalDecimator<T>::DenominatorImmutable(this->num_poly_points, rate, filter);
         denomState_left = new typename MonoFractionalDecimator<T>::DenominatorState(-denomImmutable->xifirst, denomImmutable->num_poly_points);
         denomState_right = new typename MonoFractionalDecimator<T>::DenominatorState(-denomImmutable->xifirst, denomImmutable->num_poly_points);
-        
+
     }
     catch (const std::exception& e) {
         printf("StereoFractionalDecimator::Constructor exception: %s\n", e.what());
@@ -259,9 +266,10 @@ StereoFractionalDecimator<T>::~StereoFractionalDecimator() {
 template <typename T>
 bool StereoFractionalDecimator<T>::canProcess() {
     std::lock_guard<std::mutex> lock(this->processMutex);
-    
-    size_t max_input_for_writer = static_cast<size_t>(std::ceil((this->writer->writeable() / 2.0f) / rate));
-    size_t size = std::min(this->reader->available(), max_input_for_writer);
+
+    size_t writeable_output_frames = this->writer->writeable();
+    size_t max_input_for_writer = static_cast<size_t>(std::ceil(writeable_output_frames / rate));
+    size_t size = std::min(this->reader->available() + pending_left.size(), max_input_for_writer);
     size_t filterLen = denomImmutable->filter != nullptr ? denomImmutable->filter->getOverhead() : 0;
     return ceilf(denomState_left->where) + denomImmutable->num_poly_points + filterLen < size;
 }
@@ -269,23 +277,29 @@ bool StereoFractionalDecimator<T>::canProcess() {
 template <typename T>
 void StereoFractionalDecimator<T>::process() {
     std::lock_guard<std::mutex> lock(this->processMutex);
-    
+
     int oi = 0;
     int input_frames_processed = 0;
-    
+
     size_t available_input_samples = this->reader->available();
-    size_t writeable_output_samples = this->writer->writeable();
-    size_t writeable_output_frames = writeable_output_samples / 2;
+
+    size_t writeable_output_frames = this->writer->writeable();
     size_t size_frames = std::min(available_input_samples, (size_t) std::ceil(writeable_output_frames / rate));
     size_t filterLen = filter != nullptr ? filter->getOverhead() : 0;
- 
+
     T* input = this->reader->getReadPointer();
-    T* output = this->writer->getWritePointer();
+    complex<float>* output = this->writer->getWritePointer();
 
     typename MonoFractionalDecimator<T>::ProcessState state_left;
     typename MonoFractionalDecimator<T>::ProcessState state_right;
 
-    bool leftCanProcess = left_decimator.canProcess(denomImmutable, denomState_left, available_input_samples, writeable_output_frames, rate);
+    bool leftCanProcess = left_decimator.canProcess(
+        denomImmutable,
+        denomState_left,
+        available_input_samples + pending_left.size(),
+        writeable_output_frames,
+        rate
+    );
 
     if(leftCanProcess)
     {
@@ -294,21 +308,18 @@ void StereoFractionalDecimator<T>::process() {
             std::terminate();
         }
 
-        if (input_left_buf.size() < available_input_samples) {
-            input_fm_buf.resize(available_input_samples);
-            input_left_buf.resize(available_input_samples);
-            input_right_buf.resize(available_input_samples);
+        if (pending_left.size() != pending_right.size()) {
+            size_t n = std::min(pending_left.size(), pending_right.size());
+            pending_left.resize(n);
+            pending_right.resize(n);
         }
 
-        for(size_t i = 0; i < available_input_samples; i++) {
-            input_fm_buf[i] = input[i];
-        }
-
-        size_t i_left = 0;
-        size_t i_right = 0;
+        size_t pending = pending_left.size();
+        pending_left.resize(pending + available_input_samples);
+        pending_right.resize(pending + available_input_samples);
 
         for(size_t i = 0; i < available_input_samples; i++) {
-            double mpx_signal = input_fm_buf[i];
+            double mpx_signal = input[i];
 
             mpx_delay_line[mpx_delay_index] = mpx_signal;
             size_t mpx_read_idx = (mpx_delay_index + MPX_ALIGN_MAX_DELAY - mpx_align_delay_samples) % MPX_ALIGN_MAX_DELAY;
@@ -404,39 +415,53 @@ void StereoFractionalDecimator<T>::process() {
                 if (x < -0.98) return -0.98;
                 return x;
             };
-            input_left_buf [i_left++]  = peak_guard(output_gain * left_out);
-            input_right_buf[i_right++] = peak_guard(output_gain * right_out);
+            pending_left[pending + i]  = peak_guard(output_gain * left_out);
+            pending_right[pending + i] = peak_guard(output_gain * right_out);
         }
 
 #if !TEST_DIRECTFMINPUT
-        state_left  = left_decimator.process(denomImmutable,  denomState_left,  input_left_buf,  i_left,  writeable_output_frames, rate);
-        state_right = right_decimator.process(denomImmutable, denomState_right, input_right_buf, i_right, writeable_output_frames, rate);
+
+        denomState_right->where = denomState_left->where;
+
+        state_left  = left_decimator.process(denomImmutable,  denomState_left,  pending_left,  pending_left.size(),  writeable_output_frames, rate);
+        state_right = right_decimator.process(denomImmutable, denomState_right, pending_right, pending_right.size(), writeable_output_frames, rate);
 
         size_t synced_input_consumed = std::min(state_left.input_processed, state_right.input_processed);
         size_t synced_output_frames  = std::min(state_left.output_processed, state_right.output_processed);
+        if (synced_input_consumed > pending_left.size()) synced_input_consumed = pending_left.size();
+
+        if (state_left.input_processed > synced_input_consumed)
+            denomState_left->where += (double) (state_left.input_processed - synced_input_consumed);
+        if (state_right.input_processed > synced_input_consumed)
+            denomState_right->where += (double) (state_right.input_processed - synced_input_consumed);
+        if (state_left.output_processed > synced_output_frames)
+            denomState_left->where -= rate * (double) (state_left.output_processed - synced_output_frames);
+        if (state_right.output_processed > synced_output_frames)
+            denomState_right->where -= rate * (double) (state_right.output_processed - synced_output_frames);
+        denomState_right->where = denomState_left->where;
 
         for (size_t i = 0; i < synced_output_frames; i++) {
-            output[i * 2]     = state_left.output[i];
-            output[i * 2 + 1] = state_right.output[i];
+            output[i] = complex<float>(state_left.output[i], state_right.output[i]);
         }
 
-        size_t input_samples_consumed  = synced_input_consumed;
-        size_t output_samples_produced = synced_output_frames * 2;
+        pending_left.erase(pending_left.begin(), pending_left.begin() + synced_input_consumed);
+        pending_right.erase(pending_right.begin(), pending_right.begin() + synced_input_consumed);
+
+        this->reader->advance(available_input_samples);
+        this->writer->advance(synced_output_frames);
 #else
-        size_t max_input_consumed = (i_left + i_right) / 2;
-        size_t min_output = i_left + i_right;
+        size_t output_frames = std::min(pending_left.size(), writeable_output_frames);
 
-        for (size_t i = 0; i < i_left; i++) {
-            output[i * 2]     = input_left_buf[i];
-            output[i * 2 + 1] = input_right_buf[i];
+        for (size_t i = 0; i < output_frames; i++) {
+            output[i] = complex<float>(pending_left[i], pending_right[i]);
         }
 
-        size_t input_samples_consumed  = max_input_consumed;
-        size_t output_samples_produced = min_output;
-#endif
+        pending_left.erase(pending_left.begin(), pending_left.begin() + output_frames);
+        pending_right.erase(pending_right.begin(), pending_right.begin() + output_frames);
 
-        this->reader->advance(input_samples_consumed);
-        this->writer->advance(output_samples_produced);
+        this->reader->advance(available_input_samples);
+        this->writer->advance(output_frames);
+#endif
     }
 }
 
